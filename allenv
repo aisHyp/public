@@ -1,0 +1,144 @@
+#!/usr/bin/env python3
+"""
+allenv — temporary, read-only project backup downloader.
+Archives selected project folders while excluding secrets and dependency/build caches.
+Requires Python 3 and cloudflared for a public Quick Tunnel.
+"""
+import os, re, sys, time, shutil, zipfile, secrets, threading, subprocess
+from pathlib import Path
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from urllib.parse import urlparse
+
+ROOT = Path("/root")
+PORT = 18767
+TTL = 300
+TOKEN = secrets.token_urlsafe(24)
+ARCHIVE = Path("/tmp/all-projects-backup.zip")
+
+# Edit this allowlist if your project folders have different names.
+PROJECTS = [
+    "izz-api", "izzapi", "izzmovies", "izzxd", "izzxdbot",
+    "bhn_scrape", "kumpulan_scrape", "snipet", "apk", "media",
+]
+
+SKIP_DIRS = {
+    ".git", "node_modules", "__pycache__", ".next", ".venv", "venv",
+    "dist", "build", ".cache", "coverage", ".idea", ".vscode",
+}
+SECRET_NAMES = {
+    ".env", ".env.local", ".env.production", ".env.development",
+    "id_rsa", "id_ed25519", "authorized_keys", "known_hosts",
+}
+SECRET_SUFFIXES = (".pem", ".key", ".p12", ".pfx")
+SECRET_PATTERNS = (
+    re.compile(r".*secret.*", re.I),
+    re.compile(r".*credential.*", re.I),
+    re.compile(r".*token.*", re.I),
+)
+
+def is_excluded(path: Path) -> bool:
+    name = path.name
+    if name.startswith("."):
+        return True
+    if name in SECRET_NAMES or name.endswith(SECRET_SUFFIXES):
+        return True
+    if any(p.fullmatch(name) for p in SECRET_PATTERNS):
+        return True
+    return False
+
+def build_archive():
+    if ARCHIVE.exists():
+        ARCHIVE.unlink()
+    with zipfile.ZipFile(ARCHIVE, "w", zipfile.ZIP_DEFLATED, compresslevel=5) as zf:
+        for folder in PROJECTS:
+            base = ROOT / folder
+            if not base.is_dir() or base.is_symlink():
+                continue
+            for current, dirs, files in os.walk(base, followlinks=False):
+                cur = Path(current)
+                dirs[:] = [
+                    d for d in dirs
+                    if d not in SKIP_DIRS
+                    and not d.startswith(".")
+                    and not (cur / d).is_symlink()
+                ]
+                for filename in files:
+                    src = cur / filename
+                    if src.is_symlink() or is_excluded(src):
+                        continue
+                    try:
+                        if not src.is_file():
+                            continue
+                        arcname = src.relative_to(ROOT)
+                        zf.write(src, arcname.as_posix())
+                    except (OSError, ValueError):
+                        pass
+
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        path = urlparse(self.path).path
+        if path == f"/{TOKEN}":
+            body = (
+                "<!doctype html><meta name='viewport' content='width=device-width'>"
+                "<title>Project Backup</title>"
+                "<h2>Project backup ready</h2>"
+                "<p>Secrets and hidden files are excluded.</p>"
+                f"<p><a href='/{TOKEN}/download'>Download all project files (.zip)</a></p>"
+            ).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        elif path == f"/{TOKEN}/download":
+            if not ARCHIVE.exists():
+                self.send_error(404, "Archive not found")
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/zip")
+            self.send_header("Content-Disposition", 'attachment; filename="all-projects-backup.zip"')
+            self.send_header("Content-Length", str(ARCHIVE.stat().st_size))
+            self.end_headers()
+            with ARCHIVE.open("rb") as f:
+                shutil.copyfileobj(f, self.wfile)
+        else:
+            self.send_error(404)
+    def log_message(self, *args):
+        pass
+
+def main():
+    build_archive()
+    server = HTTPServer(("127.0.0.1", PORT), Handler)
+    server.timeout = 1
+    stop_at = time.time() + TTL
+    proc = None
+    try:
+        proc = subprocess.Popen(
+            ["cloudflared", "tunnel", "--url", f"http://127.0.0.1:{PORT}", "--no-autoupdate"],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
+        )
+        url = None
+        while time.time() < stop_at and proc.poll() is None:
+            line = proc.stdout.readline()
+            if line:
+                match = re.search(r"https://[a-z0-9-]+\.trycloudflare\.com", line)
+                if match:
+                    url = match.group(0)
+                    break
+        if not url:
+            raise RuntimeError("Cloudflare Quick Tunnel URL was not detected.")
+        print(f"Download page: {url}/{TOKEN}", flush=True)
+        print(f"Auto-stops in {TTL} seconds.", flush=True)
+        while time.time() < stop_at and proc.poll() is None:
+            server.handle_request()
+    finally:
+        server.server_close()
+        if proc and proc.poll() is None:
+            proc.terminate()
+            try: proc.wait(timeout=3)
+            except subprocess.TimeoutExpired: proc.kill()
+        try: ARCHIVE.unlink()
+        except FileNotFoundError: pass
+
+if __name__ == "__main__":
+    main()
