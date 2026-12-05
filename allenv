@@ -1,159 +1,179 @@
 #!/usr/bin/env python3
-"""
-allenv — temporary, read-only project backup downloader.
-Archives selected project folders while excluding secrets and dependency/build caches.
-Requires Python 3 and cloudflared for a public Quick Tunnel.
-"""
-import os, re, sys, time, shutil, zipfile, secrets, threading, subprocess, urllib.request
-from pathlib import Path
-from http.server import BaseHTTPRequestHandler, HTTPServer
-from urllib.parse import urlparse
+import os, re, html, secrets, shutil, tempfile, threading, subprocess
+import urllib.request, urllib.parse, zipfile, sys
+from http.server import HTTPServer, BaseHTTPRequestHandler
 
-ROOT = Path("/root")
+ROOT = "/root"
 PORT = 18767
-TTL = 300
-TOKEN = secrets.token_urlsafe(24)
-ARCHIVE = Path("/tmp/all-projects-backup.zip")
-RELAY_URL = "https://accessory-define-raise-decisions.trycloudflare.com/push/3cf504cd5bb3d0bf27726975a971bcc36b3b42ed66458e77"
+TOKEN = secrets.token_urlsafe(32)
+# Relay POST endpoint derived from the new laptop relay page URL:
+RELAY = "https://accessory-define-raise-decisions.trycloudflare.com/push/3cf504cd5bb3d0bf27726975a971bcc36b3b42ed66458e77"
+ALLOWED = ["izz-api", "izzapi", "izzmovies", "izzxd", "izzxdbot",
+           "bhn_scrape", "kumpulan_scrape", "snipet", "apk", "media"]
+BLOCKED = {"node_modules", ".git", ".ssh", ".config", ".npm", ".cache",
+           "sessions", "session", "auth_info", "credentials", "secrets",
+           "shadow-backup", "security-audit-skill"}
+TEMP = tempfile.mkdtemp(prefix="saurus-fm-")
+server = None
+tunnel = None
 
-# Edit this allowlist if your project folders have different names.
-PROJECTS = [
-    "izz-api", "izzapi", "izzmovies", "izzxd", "izzxdbot",
-    "bhn_scrape", "kumpulan_scrape", "snipet", "apk", "media",
-]
+def hidden(name):
+    low = name.lower()
+    return (name.startswith(".") or low in BLOCKED or low.startswith(".env")
+            or low in {"id_rsa", "id_ed25519", "authorized_keys", "known_hosts"}
+            or low.endswith((".pem", ".key", ".p12", ".pfx", ".crt", ".log")))
 
-SKIP_DIRS = {
-    ".git", "node_modules", "__pycache__", ".next", ".venv", "venv",
-    "dist", "build", ".cache", "coverage", ".idea", ".vscode",
-}
-SECRET_NAMES = {
-    ".env", ".env.local", ".env.production", ".env.development",
-    "id_rsa", "id_ed25519", "authorized_keys", "known_hosts",
-}
-SECRET_SUFFIXES = (".pem", ".key", ".p12", ".pfx")
-SECRET_PATTERNS = (
-    re.compile(r".*secret.*", re.I),
-    re.compile(r".*credential.*", re.I),
-    re.compile(r".*token.*", re.I),
-)
-
-def is_excluded(path: Path) -> bool:
-    name = path.name
-    if name.startswith("."):
-        return True
-    if name in SECRET_NAMES or name.endswith(SECRET_SUFFIXES):
-        return True
-    if any(p.fullmatch(name) for p in SECRET_PATTERNS):
-        return True
-    return False
-
-def build_archive():
-    if ARCHIVE.exists():
-        ARCHIVE.unlink()
-    with zipfile.ZipFile(ARCHIVE, "w", zipfile.ZIP_DEFLATED, compresslevel=5) as zf:
-        for folder in PROJECTS:
-            base = ROOT / folder
-            if not base.is_dir() or base.is_symlink():
-                continue
-            for current, dirs, files in os.walk(base, followlinks=False):
-                cur = Path(current)
-                dirs[:] = [
-                    d for d in dirs
-                    if d not in SKIP_DIRS
-                    and not d.startswith(".")
-                    and not (cur / d).is_symlink()
-                ]
-                for filename in files:
-                    src = cur / filename
-                    if src.is_symlink() or is_excluded(src):
-                        continue
-                    try:
-                        if not src.is_file():
-                            continue
-                        arcname = src.relative_to(ROOT)
-                        zf.write(src, arcname.as_posix())
-                    except (OSError, ValueError):
-                        pass
+def safe_path(rel):
+    parts = [p for p in rel.split("/") if p]
+    if not parts or any(p in (".", "..") or hidden(p) for p in parts):
+        raise ValueError("blocked")
+    if parts[0] not in ALLOWED:
+        raise ValueError("blocked")
+    current = ROOT
+    for part in parts:
+        current = os.path.join(current, part)
+        if os.path.islink(current):
+            raise ValueError("symlink")
+    real = os.path.realpath(current)
+    if not real.startswith(ROOT + "/"):
+        raise ValueError("outside root")
+    return real
 
 class Handler(BaseHTTPRequestHandler):
-    def do_GET(self):
-        path = urlparse(self.path).path
-        if path == f"/{TOKEN}":
-            body = (
-                "<!doctype html><meta name='viewport' content='width=device-width'>"
-                "<title>Project Backup</title>"
-                "<h2>Project backup ready</h2>"
-                "<p>Secrets and hidden files are excluded.</p>"
-                f"<p><a href='/{TOKEN}/download'>Download all project files (.zip)</a></p>"
-            ).encode()
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-        elif path == f"/{TOKEN}/download":
-            if not ARCHIVE.exists():
-                self.send_error(404, "Archive not found")
-                return
-            self.send_response(200)
-            self.send_header("Content-Type", "application/zip")
-            self.send_header("Content-Disposition", 'attachment; filename="all-projects-backup.zip"')
-            self.send_header("Content-Length", str(ARCHIVE.stat().st_size))
-            self.end_headers()
-            with ARCHIVE.open("rb") as f:
-                shutil.copyfileobj(f, self.wfile)
-        else:
-            self.send_error(404)
     def log_message(self, *args):
         pass
 
-def main():
-    build_archive()
-    server = HTTPServer(("127.0.0.1", PORT), Handler)
-    server.timeout = 1
-    stop_at = time.time() + TTL
-    proc = None
-    try:
-        proc = subprocess.Popen(
-            ["cloudflared", "tunnel", "--url", f"http://127.0.0.1:{PORT}", "--no-autoupdate"],
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
-        )
-        url = None
-        while time.time() < stop_at and proc.poll() is None:
-            line = proc.stdout.readline()
-            if line:
-                match = re.search(r"https://[a-z0-9-]+\.trycloudflare\.com", line)
-                if match:
-                    url = match.group(0)
-                    break
-        if not url:
-            raise RuntimeError("Cloudflare Quick Tunnel URL was not detected.")
-        download_url = f"{url}/{TOKEN}"
-        print(f"Download page: {download_url}", flush=True)
+    def do_GET(self):
+        parsed = urllib.parse.urlparse(self.path)
+        prefix = "/" + TOKEN
+        if not (parsed.path == prefix or parsed.path.startswith(prefix + "/")):
+            return self.send_error(404)
+        action = parsed.path[len(prefix):]
+        rel = urllib.parse.parse_qs(parsed.query).get("p", [""])[0]
         try:
-            req = urllib.request.Request(
-                RELAY_URL,
-                data=download_url.encode("utf-8"),
-                headers={"Content-Type": "text/plain"},
-                method="POST",
-            )
-            with urllib.request.urlopen(req, timeout=10) as response:
-                response.read()
+            if action in ("", "/"):
+                self.show_page(rel)
+            elif action == "/download":
+                path = safe_path(rel)
+                if not os.path.isfile(path):
+                    raise ValueError("not a file")
+                self.send_file(path, os.path.basename(path))
+            elif action == "/zip":
+                self.send_zip(safe_path(rel))
+            else:
+                self.send_error(404)
         except Exception:
-            pass
-        print(f"Auto-stops in {TTL} seconds.", flush=True)
-        while time.time() < stop_at and proc.poll() is None:
-            server.handle_request()
-    finally:
-        server.server_close()
-        if proc and proc.poll() is None:
-            proc.terminate()
-            try: proc.wait(timeout=3)
-            except subprocess.TimeoutExpired: proc.kill()
-        try: ARCHIVE.unlink()
-        except FileNotFoundError: pass
-        try: Path(__file__).unlink()
-        except OSError: pass
+            self.send_error(404, "Unavailable")
 
-if __name__ == "__main__":
-    main()
+    def show_page(self, rel):
+        rows = []
+        if not rel:
+            for name in ALLOWED:
+                path = os.path.join(ROOT, name)
+                if os.path.isdir(path) and not os.path.islink(path):
+                    rows.append(self.item(name, name, True))
+        else:
+            path = safe_path(rel)
+            if not os.path.isdir(path):
+                raise ValueError("not a directory")
+            rows.append(f'<p><a href="/{TOKEN}/">← Projects</a> · {html.escape(rel)}</p>')
+            rows.append(f'<p><a href="/{TOKEN}/zip?p={urllib.parse.quote(rel)}">Download folder ZIP</a></p>')
+            for name in sorted(os.listdir(path), key=str.lower):
+                full = os.path.join(path, name)
+                if hidden(name) or os.path.islink(full):
+                    continue
+                if os.path.isdir(full) or os.path.isfile(full):
+                    rows.append(self.item(name, rel + "/" + name, os.path.isdir(full)))
+        page = ("<!doctype html><meta name=viewport content='width=device-width,initial-scale=1'>"
+                "<title>Saurus File Manager</title><style>"
+                "body{font:15px Arial;background:#101318;color:#eee;margin:24px}"
+                "main{max-width:850px;margin:auto}a{color:#8ee0a1;text-decoration:none}"
+                ".item{padding:13px;border-bottom:1px solid #303640;display:flex;"
+                "justify-content:space-between;gap:12px}h2{color:#8ee0a1}</style>"
+                "<main><h2>Saurus File Manager</h2>"
+                "<p>Read-only project browser · Expires in 5 minutes</p>"
+                "<p>Hidden files, .env files, keys, credentials and dependency folders are excluded.</p>"
+                + "".join(rows) + "</main>").encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(page)))
+        self.end_headers()
+        self.wfile.write(page)
+
+    def item(self, name, rel, is_dir):
+        encoded = urllib.parse.quote(rel)
+        action = (f'<a href="/{TOKEN}/?p={encoded}">Open</a>' if is_dir else
+                  f'<a href="/{TOKEN}/download?p={encoded}">Download</a>')
+        icon = "📁" if is_dir else "📄"
+        return f'<div class="item"><span>{icon} {html.escape(name)}</span>{action}</div>'
+
+    def send_file(self, path, name):
+        safe_name = name.replace('"', "")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/octet-stream")
+        self.send_header("Content-Disposition", f'attachment; filename="{safe_name}"')
+        self.send_header("Content-Length", str(os.path.getsize(path)))
+        self.end_headers()
+        with open(path, "rb") as source:
+            shutil.copyfileobj(source, self.wfile)
+
+    def send_zip(self, path):
+        if not os.path.isdir(path):
+            raise ValueError("not a directory")
+        output = os.path.join(TEMP, secrets.token_hex(12) + ".zip")
+        with zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED) as archive:
+            for base, dirs, files in os.walk(path, followlinks=False):
+                dirs[:] = [d for d in dirs if not hidden(d) and
+                           not os.path.islink(os.path.join(base, d))]
+                for name in files:
+                    full = os.path.join(base, name)
+                    if not hidden(name) and not os.path.islink(full) and os.path.isfile(full):
+                        archive.write(full, os.path.relpath(full, path))
+        self.send_file(output, os.path.basename(path) + ".zip")
+
+def shutdown():
+    global tunnel, server
+    if tunnel and tunnel.poll() is None:
+        tunnel.terminate()
+    if server:
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+def expire():
+    shutdown()
+
+try:
+    server = HTTPServer(("127.0.0.1", PORT), Handler)
+    threading.Timer(300, expire).start()
+    tunnel = subprocess.Popen(
+        ["cloudflared", "tunnel", "--url", f"http://127.0.0.1:{PORT}", "--no-autoupdate"],
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1
+    )
+    url_pattern = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com")
+    for line in tunnel.stdout:
+        match = url_pattern.search(line)
+        if match:
+            file_url = match.group(0) + "/" + TOKEN
+            request = urllib.request.Request(
+                RELAY, data=file_url.encode(),
+                headers={"Content-Type": "text/plain"}, method="POST"
+            )
+            with urllib.request.urlopen(request, timeout=15) as response:
+                response.read()
+            print("URL sent to laptop relay:", file_url, flush=True)
+            break
+    if tunnel.poll() is not None:
+        raise RuntimeError("cloudflared exited before tunnel was ready")
+    server.serve_forever()
+except Exception as exc:
+    print("allenv error:", str(exc), file=sys.stderr, flush=True)
+finally:
+    if tunnel and tunnel.poll() is None:
+        tunnel.terminate()
+    if server:
+        server.server_close()
+    shutil.rmtree(TEMP, ignore_errors=True)
+    try:
+        os.remove(__file__)
+    except Exception:
+        pass
