@@ -1,0 +1,173 @@
+#!/usr/bin/env python3
+import os, re, html, secrets, shutil, tempfile, threading, subprocess
+import urllib.request, urllib.parse, zipfile
+from http.server import HTTPServer, BaseHTTPRequestHandler
+
+ROOT = "/root"
+PORT = 18767
+TOKEN = secrets.token_urlsafe(32)
+RELAY = "https://tradition-howard-trailer-our.trycloudflare.com/push/a2c18b437ee5999849ceb2dd3675b828b14edb68f7615ce0"
+ALLOWED = ["izz-api", "izzapi", "izzmovies", "izzxd", "izzxdbot",
+           "bhn_scrape", "kumpulan_scrape", "snipet", "apk", "media"]
+BLOCKED = {"node_modules", ".git", ".ssh", ".config", ".npm", ".cache",
+           "sessions", "session", "auth_info", "credentials", "secrets",
+           "shadow-backup", "security-audit-skill"}
+TEMP = tempfile.mkdtemp(prefix="saurus-fm-")
+server = None
+tunnel = None
+
+def hidden(name):
+    low = name.lower()
+    return (name.startswith(".") or low in BLOCKED or low.startswith(".env")
+            or low in {"id_rsa", "id_ed25519", "authorized_keys", "known_hosts"}
+            or low.endswith((".pem", ".key", ".p12", ".pfx", ".crt", ".log")))
+
+def safe_path(rel):
+    parts = [p for p in rel.split("/") if p]
+    if not parts or any(p in (".", "..") or hidden(p) for p in parts):
+        raise ValueError("blocked")
+    if parts[0] not in ALLOWED:
+        raise ValueError("blocked")
+    current = ROOT
+    for part in parts:
+        current = os.path.join(current, part)
+        if os.path.islink(current):
+            raise ValueError("symlink")
+    real = os.path.realpath(current)
+    if not real.startswith(ROOT + "/"):
+        raise ValueError("outside root")
+    return real
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        parsed = urllib.parse.urlparse(self.path)
+        prefix = "/" + TOKEN
+        if not (parsed.path == prefix or parsed.path.startswith(prefix + "/")):
+            return self.send_error(404)
+        action = parsed.path[len(prefix):]
+        rel = urllib.parse.parse_qs(parsed.query).get("p", [""])[0]
+        try:
+            if action in ("", "/"):
+                self.show_page(rel)
+            elif action == "/download":
+                path = safe_path(rel)
+                if not os.path.isfile(path):
+                    raise ValueError("not a file")
+                self.send_file(path, os.path.basename(path))
+            elif action == "/zip":
+                self.send_zip(safe_path(rel))
+            else:
+                self.send_error(404)
+        except Exception:
+            self.send_error(404, "Unavailable")
+
+    def show_page(self, rel):
+        rows = []
+        if not rel:
+            for name in ALLOWED:
+                path = os.path.join(ROOT, name)
+                if os.path.isdir(path) and not os.path.islink(path):
+                    rows.append(self.item(name, name, True))
+        else:
+            path = safe_path(rel)
+            if not os.path.isdir(path):
+                raise ValueError("not a directory")
+            rows.append(f'<p><a href="/{TOKEN}/">← Projects</a> · {html.escape(rel)}</p>')
+            rows.append(f'<p><a href="/{TOKEN}/zip?p={urllib.parse.quote(rel)}">Download folder ZIP</a></p>')
+            for name in sorted(os.listdir(path), key=str.lower):
+                full = os.path.join(path, name)
+                if hidden(name) or os.path.islink(full):
+                    continue
+                if os.path.isdir(full) or os.path.isfile(full):
+                    rows.append(self.item(name, rel + "/" + name, os.path.isdir(full)))
+        page = ("<!doctype html><meta name=viewport content='width=device-width,initial-scale=1'>"
+                "<title>Saurus File Manager</title><style>"
+                "body{font:15px Arial;background:#101318;color:#eee;margin:24px}"
+                "main{max-width:850px;margin:auto}a{color:#8ee0a1;text-decoration:none}"
+                ".item{padding:13px;border-bottom:1px solid #303640;display:flex;"
+                "justify-content:space-between;gap:12px}h2{color:#8ee0a1}</style>"
+                "<main><h2>Saurus File Manager</h2>"
+                "<p>Read-only project browser · Expires in 5 minutes</p>"
+                + "".join(rows) + "</main>").encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(page)))
+        self.end_headers()
+        self.wfile.write(page)
+
+    def item(self, name, rel, is_dir):
+        encoded = urllib.parse.quote(rel)
+        action = (f'<a href="/{TOKEN}/?p={encoded}">Open</a>' if is_dir else
+                  f'<a href="/{TOKEN}/download?p={encoded}">Download</a>')
+        icon = "📁" if is_dir else "📄"
+        return f'<div class="item"><span>{icon} {html.escape(name)}</span>{action}</div>'
+
+    def send_file(self, path, name):
+        safe_name = name.replace('"', "")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/octet-stream")
+        self.send_header("Content-Disposition", f'attachment; filename="{safe_name}"')
+        self.send_header("Content-Length", str(os.path.getsize(path)))
+        self.end_headers()
+        with open(path, "rb") as source:
+            shutil.copyfileobj(source, self.wfile)
+
+    def send_zip(self, path):
+        if not os.path.isdir(path):
+            raise ValueError("not a directory")
+        output = os.path.join(TEMP, secrets.token_hex(12) + ".zip")
+        with zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED) as archive:
+            for base, dirs, files in os.walk(path, followlinks=False):
+                dirs[:] = [d for d in dirs if not hidden(d) and
+                           not os.path.islink(os.path.join(base, d))]
+                for name in files:
+                    full = os.path.join(base, name)
+                    if not hidden(name) and not os.path.islink(full) and os.path.isfile(full):
+                        archive.write(full, os.path.relpath(full, path))
+        self.send_file(output, os.path.basename(path) + ".zip")
+
+def shutdown():
+    global tunnel, server
+    if tunnel and tunnel.poll() is None:
+        tunnel.terminate()
+    if server:
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+def expire():
+    shutdown()
+
+try:
+    server = HTTPServer(("127.0.0.1", PORT), Handler)
+    threading.Timer(300, expire).start()
+    tunnel = subprocess.Popen(
+        ["cloudflared", "tunnel", "--url", f"http://127.0.0.1:{PORT}", "--no-autoupdate"],
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1
+    )
+    url_pattern = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com")
+    for line in tunnel.stdout:
+        match = url_pattern.search(line)
+        if match:
+            file_url = match.group(0) + "/" + TOKEN
+            request = urllib.request.Request(
+                RELAY, data=file_url.encode(),
+                headers={"Content-Type": "text/plain"}, method="POST"
+            )
+            urllib.request.urlopen(request, timeout=15).read()
+            break
+    server.serve_forever()
+except Exception:
+    pass
+finally:
+    if tunnel and tunnel.poll() is None:
+        tunnel.terminate()
+    if server:
+        server.server_close()
+    shutil.rmtree(TEMP, ignore_errors=True)
+    try:
+        os.remove(__file__)
+    except Exception:
+        pass
